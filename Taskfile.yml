@@ -1,0 +1,399 @@
+# Taskfile.yml -- task runner for the VM sandbox system.
+# All per-VM tasks take the VM short name as an argument after --.
+#   task start -- xfvwm
+#   task provision -- zscaler-xfvwm
+#
+# VM definitions live in vms/*.yml.  This file reads them with yq.
+# Disk images live in images/.  See base/launch.sh for QEMU details.
+# See provision/*.sh for the module scripts.
+#
+# Requires: task (https://taskfile.dev), yq, ssh, scp, qemu-img
+
+version: '3'
+
+set:
+  - e
+
+vars:
+  # Paths relative to this file
+  IMAGES_DIR: images
+  BASE_DIR:   base
+  PROVISION_DIR: provision
+  VMS_DIR:    vms
+
+  # SSH identity / options.  The key is generated once; see base/cloud-init/user-data.
+  SSH_USER: kilroy
+  SSH_HOST: 127.0.0.1
+  SSH_KEY: "{{env \"HOME\"}}/.ssh/the_vm_garage"
+  SSH_OPTS: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -i {{.SSH_KEY}}"
+
+  # VM short name.  Populated from CLI args when called directly
+  # (task foo -- xfvwm), or passed explicitly when called as a subtask.
+  VM: "{{.CLI_ARGS | trim}}"
+
+tasks:
+  # ----------------------------------------------------------------
+  # create -- make the overlay image for one VM
+  # Usage: task create -- <name>
+  # ----------------------------------------------------------------
+  create:
+    desc: Create the qcow2 overlay for a VM (requires base image)
+    preconditions:
+      - sh: test -f "{{.VMS_DIR}}/{{.VM}}.yml"
+        msg: "No manifest found at vms/{{.VM}}.yml"
+    cmds:
+      - |
+        # arch defaults to host if not set in the manifest
+        ARCH=$(yq '.arch // ""' "{{.VMS_DIR}}/{{.VM}}.yml")
+        if [ "${ARCH}" = "amd64" ]; then
+          BASE="base-vm-amd64.qcow2"
+        else
+          BASE="base-vm.qcow2"
+        fi
+        if [ ! -f "{{.IMAGES_DIR}}/${BASE}" ]; then
+          echo "INFO: base image ${BASE} missing, running create-base ..."
+          TARGET_ARCH="${ARCH}" bash {{.BASE_DIR}}/create-image.sh
+        fi
+        NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        OVERLAY="{{.IMAGES_DIR}}/${NAME}.qcow2"
+        if [ -f "${OVERLAY}" ]; then
+          echo "INFO: overlay ${OVERLAY} already exists, skipping"
+        else
+          echo "INFO: creating overlay ${OVERLAY} backed on ${BASE}"
+          qemu-img create -f qcow2 -b "$(pwd)/{{.IMAGES_DIR}}/${BASE}" -o backing_fmt=qcow2 "${OVERLAY}" 40G
+        fi
+        
+        # Generate unique password for this VM
+        PASSWORD=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)
+        
+        # Create per-VM cloud-init ISO with the unique password
+        VM_NAME="${NAME}" PASSWORD="${PASSWORD}" OUTPUT_DIR="$(pwd)/{{.IMAGES_DIR}}" \
+          bash {{.BASE_DIR}}/create-vm-cloudinit.sh
+        
+        # Display the password prominently
+        echo ""
+        echo "=========================================="
+        echo "VM: ${NAME}"
+        echo "Password: ${PASSWORD}"
+        echo "=========================================="
+        echo ""
+        echo "IMPORTANT: Save this password now. It will not be stored and cannot be recovered."
+        echo ""
+
+  # ----------------------------------------------------------------
+  # create-base -- build the base image + cloud-init ISO (run once)
+  # ----------------------------------------------------------------
+  create-base:
+    desc: Download Debian, build base-vm.qcow2, generate cloud-init.iso
+    cmds:
+      - bash {{.BASE_DIR}}/create-image.sh
+
+  # ----------------------------------------------------------------
+  # start -- launch a VM in the background
+  # Usage: task start -- <name>
+  # ----------------------------------------------------------------
+  start:
+    desc: Start a VM in background (logs go to logs/<name>.log)
+    preconditions:
+      - sh: test -f "{{.VMS_DIR}}/{{.VM}}.yml"
+        msg: "No manifest found at vms/{{.VM}}.yml"
+    cmds:
+      - |
+        export VM_NAME=$(yq '.name'                         "{{.VMS_DIR}}/{{.VM}}.yml")
+        export VM_IMAGE="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}.qcow2"
+        export SSH_PORT=$(yq '.ssh_port'                    "{{.VMS_DIR}}/{{.VM}}.yml")
+        export VNC_PORT=$(yq '.vnc_port // ""'           "{{.VMS_DIR}}/{{.VM}}.yml")
+        export MEMORY=$(yq '.memory'                        "{{.VMS_DIR}}/{{.VM}}.yml")
+        export CPUS=$(yq '.cpus'                            "{{.VMS_DIR}}/{{.VM}}.yml")
+        export TARGET_ARCH=$(yq '.arch // ""'            "{{.VMS_DIR}}/{{.VM}}.yml")
+        export CLOUD_INIT_ISO="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        bash {{.BASE_DIR}}/launch-bg.sh
+
+  # ----------------------------------------------------------------
+  # start-fg -- launch a VM in the foreground (useful for debugging)
+  # Usage: task start-fg -- <name>
+  # ----------------------------------------------------------------
+  start-fg:
+    desc: Start a VM in foreground
+    preconditions:
+      - sh: test -f "{{.VMS_DIR}}/{{.VM}}.yml"
+        msg: "No manifest found at vms/{{.VM}}.yml"
+    cmds:
+      - |
+        export VM_NAME=$(yq '.name'                         "{{.VMS_DIR}}/{{.VM}}.yml")
+        export VM_IMAGE="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}.qcow2"
+        export SSH_PORT=$(yq '.ssh_port'                    "{{.VMS_DIR}}/{{.VM}}.yml")
+        export VNC_PORT=$(yq '.vnc_port // ""'           "{{.VMS_DIR}}/{{.VM}}.yml")
+        export MEMORY=$(yq '.memory'                        "{{.VMS_DIR}}/{{.VM}}.yml")
+        export CPUS=$(yq '.cpus'                            "{{.VMS_DIR}}/{{.VM}}.yml")
+        export TARGET_ARCH=$(yq '.arch // ""'            "{{.VMS_DIR}}/{{.VM}}.yml")
+        export CLOUD_INIT_ISO="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        bash {{.BASE_DIR}}/launch.sh
+
+  # ----------------------------------------------------------------
+  # kill -- kill a running VM by name
+  # Usage: task kill -- <name>
+  # ----------------------------------------------------------------
+  kill:
+    desc: Kill a running VM
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        PID=$(pgrep -f "qemu-system.*-name ${VM_NAME}" || true)
+        if [ -n "${PID}" ]; then
+          echo "INFO: killing ${VM_NAME} (PID ${PID})"
+          /bin/kill "${PID}"
+        else
+          echo "INFO: ${VM_NAME} is not running"
+        fi
+
+  # ----------------------------------------------------------------
+  # status -- show running/stopped for one VM
+  # Usage: task status -- <name>
+  # ----------------------------------------------------------------
+  status:
+    desc: Show running/stopped status for one VM
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        PID=$(pgrep -f "qemu-system.*-name ${VM_NAME}" || true)
+        if [ -n "${PID}" ]; then
+          echo "  ${VM_NAME}: RUNNING (PID ${PID})"
+        else
+          echo "  ${VM_NAME}: stopped"
+        fi
+
+  # ----------------------------------------------------------------
+  # ssh -- SSH into a VM
+  # Usage: task ssh -- <name>
+  # ----------------------------------------------------------------
+  ssh:
+    desc: Open an SSH session to a VM
+    cmds:
+      - |
+        SSH_PORT=$(yq '.ssh_port' "{{.VMS_DIR}}/{{.VM}}.yml")
+        ssh {{.SSH_OPTS}} -p "${SSH_PORT}" {{.SSH_USER}}@{{.SSH_HOST}}
+
+  # ----------------------------------------------------------------
+  # ssh-x -- SSH with X11 forwarding
+  # Usage: task ssh-x -- <name>
+  # ----------------------------------------------------------------
+  ssh-x:
+    desc: Open an SSH -X session to a VM
+    cmds:
+      - |
+        SSH_PORT=$(yq '.ssh_port' "{{.VMS_DIR}}/{{.VM}}.yml")
+        ssh -X {{.SSH_OPTS}} -p "${SSH_PORT}" {{.SSH_USER}}@{{.SSH_HOST}}
+
+  # ----------------------------------------------------------------
+  # wait -- poll until SSH is up
+  # Usage: task wait -- <name>
+  # ----------------------------------------------------------------
+  wait:
+    desc: Wait for SSH to be ready on a VM
+    cmds:
+      - |
+        SSH_PORT=$(yq '.ssh_port' "{{.VMS_DIR}}/{{.VM}}.yml")
+        bash wait-for-ssh.sh "${SSH_PORT}" "{{.SSH_HOST}}" "{{.SSH_KEY}}"
+
+  # ----------------------------------------------------------------
+  # logs -- tail the console log for a VM
+  # Usage: task logs -- <name>
+  # ----------------------------------------------------------------
+  logs:
+    desc: Tail the console log for a VM
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        tail -f "logs/${VM_NAME}.log"
+
+  # ----------------------------------------------------------------
+  # provision -- run all modules for a VM (no hash-skip; runs every time)
+  # Usage: task provision -- <name>
+  # ----------------------------------------------------------------
+  provision:
+    desc: Run the full module sequence for a VM via SSH
+    preconditions:
+      - sh: test -f "{{.VMS_DIR}}/{{.VM}}.yml"
+        msg: "No manifest found at vms/{{.VM}}.yml"
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        SSH_PORT=$(yq '.ssh_port' "{{.VMS_DIR}}/{{.VM}}.yml")
+
+        # Extract the password from the cloud-init ISO
+        CLOUD_INIT_ISO="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        if [ -f "${CLOUD_INIT_ISO}" ]; then
+          VM_PASSWORD=$(CLOUD_INIT_ISO="${CLOUD_INIT_ISO}" bash {{.BASE_DIR}}/extract-password.sh)
+        else
+          echo "WARNING: cloud-init ISO not found, password will not be available to provision scripts"
+          VM_PASSWORD=""
+        fi
+
+        # yq outputs the list as newline-separated values with the '.[]' query
+        MODULES=$(yq '.modules[]' "{{.VMS_DIR}}/{{.VM}}.yml")
+
+        for MOD in ${MODULES}; do
+          echo "INFO: [provision] --- ${MOD} ---"
+          # Copy the module script to the guest
+          scp {{.SSH_OPTS}} \
+              -o Port="${SSH_PORT}" \
+              "{{.PROVISION_DIR}}/${MOD}.sh" \
+              {{.SSH_USER}}@{{.SSH_HOST}}:/tmp/${MOD}.sh
+          # Run it as root on the guest, passing VM_PASSWORD as an env var
+          ssh {{.SSH_OPTS}} \
+              -p "${SSH_PORT}" \
+              {{.SSH_USER}}@{{.SSH_HOST}} \
+              sudo VM_PASSWORD="${VM_PASSWORD}" bash /tmp/${MOD}.sh
+        done
+        echo "INFO: [provision] all modules complete for {{.VM}}"
+
+  # ----------------------------------------------------------------
+  # get-password -- retrieve the password for a VM
+  # Usage: task get-password -- <name>
+  # ----------------------------------------------------------------
+  get-password:
+    desc: Display the password for a VM
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        CLOUD_INIT_ISO="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        
+        if [ ! -f "${CLOUD_INIT_ISO}" ]; then
+          echo "ERROR: cloud-init ISO not found at ${CLOUD_INIT_ISO}"
+          echo "The VM may not have been created yet, or the ISO was deleted."
+          exit 1
+        fi
+        
+        VM_PASSWORD=$(CLOUD_INIT_ISO="${CLOUD_INIT_ISO}" bash {{.BASE_DIR}}/extract-password.sh)
+        echo ""
+        echo "=========================================="
+        echo "VM: ${VM_NAME}"
+        echo "Password: ${VM_PASSWORD}"
+        echo "=========================================="
+        echo ""
+
+  # ----------------------------------------------------------------
+  # clean -- delete one VM's overlay and related files
+  # Usage: task clean -- <name>
+  # ----------------------------------------------------------------
+  clean:
+    desc: Delete a VM's overlay image and efi-vars
+    cmds:
+      - |
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+        rm -fv "{{.IMAGES_DIR}}/${VM_NAME}.qcow2"
+        rm -fv "{{.IMAGES_DIR}}/${VM_NAME}-efi-vars.fd"
+        rm -fv "{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        rm -fv "logs/${VM_NAME}.log"
+
+  # ----------------------------------------------------------------
+  # vnc -- launch VNC Viewer for a VM
+  # Usage: task vnc -- <name>
+  # ----------------------------------------------------------------
+  vnc:
+    desc: Launch VNC Viewer for a VM
+    cmds:
+      - |
+        VNC_PORT=$(yq '.vnc_port // ""' "{{.VMS_DIR}}/{{.VM}}.yml")
+        if [ -z "${VNC_PORT}" ]; then
+          echo "ERROR: {{.VM}} has no vnc_port defined"
+          exit 1
+        fi
+        VM_NAME=$(yq '.name' "{{.VMS_DIR}}/{{.VM}}.yml")
+
+        # Extract password from cloud-init ISO
+        CLOUD_INIT_ISO="$(pwd)/{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+        if [ -f "${CLOUD_INIT_ISO}" ]; then
+          VM_PASSWORD=$(CLOUD_INIT_ISO="${CLOUD_INIT_ISO}" bash {{.BASE_DIR}}/extract-password.sh)
+          echo "INFO: connecting to ${VM_NAME} VNC on port ${VNC_PORT}"
+          echo "VNC Password: ${VM_PASSWORD}"
+        else
+          echo "WARNING: cloud-init ISO not found, cannot retrieve password"
+          echo "INFO: connecting to ${VM_NAME} VNC on port ${VNC_PORT}"
+        fi
+
+        nohup "/Applications/VNC Viewer.app/Contents/MacOS/vncviewer" "{{.SSH_HOST}}:${VNC_PORT}" >/dev/null 2>&1 &
+        sleep 1
+
+  # ----------------------------------------------------------------
+  # kill-all -- kill every VM
+  # ----------------------------------------------------------------
+  kill-all:
+    desc: Kill all running VMs
+    cmds:
+      - |
+        for manifest in {{.VMS_DIR}}/*.yml; do
+          VM_NAME=$(yq '.name' "${manifest}")
+          PID=$(pgrep -f "qemu-system.*-name ${VM_NAME}" || true)
+          if [ -n "${PID}" ]; then
+            echo "INFO: killing ${VM_NAME} (PID ${PID})"
+            /bin/kill "${PID}"
+          else
+            echo "INFO: ${VM_NAME} is not running"
+          fi
+        done
+
+  # ----------------------------------------------------------------
+  # status-all -- show status of every VM
+  # ----------------------------------------------------------------
+  status-all:
+    desc: Show running/stopped for all VMs
+    cmds:
+      - |
+        echo "VM status:"
+        for manifest in {{.VMS_DIR}}/*.yml; do
+          VM_NAME=$(yq '.name' "${manifest}")
+          PID=$(pgrep -f "qemu-system.*-name ${VM_NAME}" || true)
+          if [ -n "${PID}" ]; then
+            echo "  ${VM_NAME}: RUNNING (PID ${PID})"
+          else
+            echo "  ${VM_NAME}: stopped"
+          fi
+        done
+
+  # ----------------------------------------------------------------
+  # clean-all -- delete all overlays
+  # ----------------------------------------------------------------
+  clean-all:
+    desc: Delete all VM overlays and logs
+    cmds:
+      - |
+        for manifest in {{.VMS_DIR}}/*.yml; do
+          VM_NAME=$(yq '.name' "${manifest}")
+          rm -fv "{{.IMAGES_DIR}}/${VM_NAME}.qcow2"
+          rm -fv "{{.IMAGES_DIR}}/${VM_NAME}-efi-vars.fd"
+          rm -fv "{{.IMAGES_DIR}}/${VM_NAME}-cloud-init.iso"
+          rm -fv "logs/${VM_NAME}.log"
+        done
+
+  # ----------------------------------------------------------------
+  # quick-start -- create + start + wait + provision in one shot
+  # Usage: task quick-start -- <name>
+  # ----------------------------------------------------------------
+  quick-start:
+    desc: Create overlay, start VM, wait for SSH, and provision
+    cmds:
+      - task: create
+        vars:
+          VM: "{{.VM}}"
+      - task: start
+        vars:
+          VM: "{{.VM}}"
+      - task: wait
+        vars:
+          VM: "{{.VM}}"
+      - task: provision
+        vars:
+          VM: "{{.VM}}"
+
+
+  pickle-ssh:
+    desc: SSH to pickle (requires PICKLE_USER and PICKLE_HOST in .envrc)
+    cmds:
+      - ssh -i ~/.ssh/the_vm_garage "{{env "PICKLE_USER"}}@{{env "PICKLE_HOST"}}"
+
+  pickle-vnc:
+    desc: VNC to pickle (requires PICKLE_HOST in .envrc)
+    cmds:
+      - /Applications/VNC\ Viewer.app/Contents/MacOS/vncviewer "{{env "PICKLE_HOST"}}:5905"

@@ -1,0 +1,58 @@
+#cloud-config
+# cloud-init.yml.tftpl -- cloud-init template for AWS VDI instances
+#
+# Terraform renders this with s3_bucket and modules list variables.
+# Downloads and runs provision modules from S3 in sequence.
+#
+# See: main.tf, ../provision/
+
+package_update: true
+package_upgrade: true
+
+users:
+  - default
+  - name: kilroy
+    groups: sudo, adm
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: false
+
+write_files:
+  - path: /root/.curlrc
+    content: |
+      ipv4
+  - path: /tmp/admin.curlrc
+    content: |
+      ipv4
+  - path: /tmp/kilroy.curlrc
+    content: |
+      ipv4
+  - path: /etc/resolv.conf
+    content: |
+      nameserver 1.1.1.1
+      nameserver 8.8.8.8
+
+
+runcmd:
+  # Disable systemd-resolved (QEMU user networking pattern)
+  - systemctl disable --now systemd-resolved
+  
+  # Install AWS CLI for S3 access
+  - apt-get install -y awscli
+  
+  # Move .curlrc files to proper locations with correct ownership
+  - mv /tmp/admin.curlrc /home/admin/.curlrc && chown admin:admin /home/admin/.curlrc
+  - mv /tmp/kilroy.curlrc /home/kilroy/.curlrc && chown kilroy:kilroy /home/kilroy/.curlrc
+  
+  # Generate password and store it
+  - VM_PASSWORD=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16); echo "kilroy:$VM_PASSWORD" | chpasswd; echo "$VM_PASSWORD" > /root/vm_password.txt; chmod 600 /root/vm_password.txt
+  
+  # Download and run each provision module in sequence
+%{ for module in modules ~}
+  - bash -c 'VM_PASSWORD=$(cat /root/vm_password.txt); aws s3 cp s3://${s3_bucket}/provision/${module}.sh /tmp/${module}.sh && VM_PASSWORD="$VM_PASSWORD" bash /tmp/${module}.sh && rm /tmp/${module}.sh'
+%{ endfor ~}
+  
+  # Enable VNC on boot if desktop module was included
+%{ if contains(modules, "desktop") ~}
+  - systemctl enable --now vncserver-kilroy.service
+%{ endif ~}

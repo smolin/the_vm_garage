@@ -1,0 +1,12 @@
+# VM manifest for a bare vanilla VM -- just the base module.
+# Useful for smoke-testing the base image and cloud-init before
+# provisioning anything more complex.
+# See base/launch.sh for how these fields are consumed.
+# See provision/ for the module scripts referenced in the modules list.
+
+name: vanilla-vm
+ssh_port: 2222
+memory: 8G
+cpus: 4
+modules:
+  - base

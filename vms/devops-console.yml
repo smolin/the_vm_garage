@@ -1,0 +1,13 @@
+# VM manifest for a headless DevOps console VM.
+# Includes base tools plus DevOps/cloud tooling (kubectl, AWS CLI, Azure CLI, Homebrew).
+# No desktop environment, no AI tools.
+# See base/launch.sh for how these fields are consumed.
+# See provision/ for the module scripts referenced in the modules list.
+
+name: devops-console-vm
+ssh_port: 2223
+memory: 8G
+cpus: 4
+modules:
+  - base
+  - devops-tools

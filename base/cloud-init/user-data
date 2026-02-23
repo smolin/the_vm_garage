@@ -1,0 +1,44 @@
+#cloud-config
+# Cloud-init user-data for all VMs in this system.
+# The user "kilroy" is the interactive user on every VM.
+# SSH key and password are set here; provisioning modules reference this user.
+# See provision/*.sh for what gets installed after first boot.
+
+# QEMU user networking does not forward IPv6.  Force curl to IPv4 for
+# all users.  See provision/*.sh -- they run as root via sudo.
+write_files:
+  - path: /root/.curlrc
+    content: |
+      -4
+  - path: /home/kilroy/.curlrc
+    content: |
+      -4
+runcmd:
+  - [ sed, -i, 's/PermitRootLogin.*/PermitRootLogin yes/', /etc/ssh/sshd_config ]
+  - [ sed, -i, 's/PasswordAuthentication.*/PasswordAuthentication yes/', /etc/ssh/sshd_config ]
+  - [ systemctl, restart, ssh ]
+  # QEMU's built-in DNS (10.0.2.3) does not reliably resolve all domains.
+  # Bypass systemd-resolved entirely; use 1.1.1.1 and 8.8.8.8 directly.
+  # See provision/*.sh for the $CURL IPv4 workaround.
+  - [ systemctl, stop, systemd-resolved ]
+  - [ systemctl, disable, systemd-resolved ]
+  - bash -c "echo -e 'nameserver 1.1.1.1\nnameserver 8.8.8.8' > /etc/resolv.conf"
+  # MARKER: unique password will be inserted here by create-vm-cloudinit.sh
+
+users:
+  - default
+  - name: kilroy
+    groups: sudo, adm, plugdev
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: false
+    # Initial password is locked; will be set by runcmd in per-VM cloud-init ISO
+    # This allows SSH key auth to work immediately while password is set asynchronously
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAf+CC7g6NPL69dlEHKUMeT23qUXMIszA7Js8bGucgLz kilroy@vm
+
+ssh_pwauth: true
+
+default_user:
+  name: kilroy
+  lock_passwd: false

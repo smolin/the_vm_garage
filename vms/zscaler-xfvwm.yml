@@ -1,0 +1,16 @@
+# VM manifest for the combined desktop + Zscaler VM.
+# See base/launch.sh for how these fields are consumed.
+# See provision/ for the module scripts referenced in the modules list.
+
+name: zscaler-xfvwm-vm
+ssh_port: 2225
+vnc_port: 5902
+memory: 8G
+cpus: 4
+arch: amd64
+modules:
+  - base
+  - tcg-tuning
+  - devops-tools
+  - desktop
+  - zscaler

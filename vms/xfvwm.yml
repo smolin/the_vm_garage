@@ -1,0 +1,12 @@
+# VM manifest for the desktop (fvwm + VNC) VM.
+# See base/launch.sh for how these fields are consumed.
+# See provision/ for the module scripts referenced in the modules list.
+
+name: xfvwm-vm
+ssh_port: 2224
+vnc_port: 5901
+memory: 8G
+cpus: 4
+modules:
+  - base
+  - desktop
